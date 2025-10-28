@@ -1,0 +1,96 @@
+# spark_web_logs_analysis.py
+# Ejecutar: spark-submit --master local[*] spark_web_logs_analysis.py --input /ruta/nasa_log.csv --output /ruta/resultados
+
+import argparse
+from pyspark.sql import SparkSession
+from pyspark.sql.functions import col, regexp_extract, to_timestamp, count, avg, desc, lit, when, substring, hour
+from pyspark.sql.types import StringType, IntegerType, StructType, StructField, TimestampType
+
+def create_spark():
+    return SparkSession.builder.appName("WebLogAnalysis").getOrCreate()
+
+def load_logs(spark, path):
+    # Schema definido según dataset de logs
+    schema = StructType([
+        StructField("host", StringType(), True),
+        StructField("timestamp", StringType(), True),
+        StructField("request", StringType(), True),
+        StructField("status", IntegerType(), True),
+        StructField("bytes", StringType(), True)
+    ])
+
+    df = spark.read.option("header", "true").schema(schema).csv(path)
+    return df
+
+def clean_and_transform(df):
+    # Convertir bytes a número, reemplazando "-" por 0
+    df = df.withColumn("bytes", when(col("bytes") == "-", "0").otherwise(col("bytes")).cast("int"))
+
+    # Extraer fecha/hora real
+    df = df.withColumn("datetime", to_timestamp(substring(col("timestamp"), 2, 20), "dd/MMM/yyyy:HH:mm:ss"))
+
+    # Extraer método y recurso del campo request
+    df = df.withColumn("method", regexp_extract("request", r'^(GET|POST|HEAD|PUT|DELETE)', 1))
+    df = df.withColumn("endpoint", regexp_extract("request", r' (/\S*) ', 1))
+
+    # Limpiar filas sin fecha ni host
+    df = df.filter(col("datetime").isNotNull() & col("host").isNotNull())
+
+    return df
+
+def exploratory_analysis(df, output):
+    print(" Total de registros:", df.count())
+
+    # Páginas más visitadas
+    top_pages = df.groupBy("endpoint").count().orderBy(desc("count")).limit(10)
+    print(" Páginas más visitadas:")
+    top_pages.show(truncate=False)
+
+    # Códigos de respuesta HTTP
+    status_counts = df.groupBy("status").count().orderBy("status")
+    print(" Distribución de códigos de estado:")
+    status_counts.show()
+
+    # Tasa de rebote: sesiones con solo 1 solicitud (simulada por host)
+    visits_by_host = df.groupBy("host").count()
+    total_hosts = visits_by_host.count()
+    one_hit_hosts = visits_by_host.filter(col("count") == 1).count()
+    bounce_rate = (one_hit_hosts / total_hosts) * 100
+    print(f" Tasa de rebote aproximada: {bounce_rate:.2f}%")
+
+    # Detección básica de bots: hosts con más de 1000 solicitudes
+    bot_candidates = visits_by_host.filter(col("count") > 1000)
+    print(" Hosts sospechosos (posibles bots):")
+    bot_candidates.show(truncate=False)
+
+    # Promedio de bytes transferidos
+    df.select(avg("bytes").alias("avg_bytes")).show()
+
+    # Guardar resultados
+    top_pages.coalesce(1).write.mode("overwrite").csv(output + "/top_pages", header=True)
+    status_counts.coalesce(1).write.mode("overwrite").csv(output + "/status_counts", header=True)
+    bot_candidates.coalesce(1).write.mode("overwrite").csv(output + "/bot_candidates", header=True)
+
+def main(args):
+    spark = create_spark()
+    df = load_logs(spark, args.input)
+    print("Esquema original:")
+    df.printSchema()
+
+    df_clean = clean_and_transform(df)
+    print("Después de limpieza:")
+    df_clean.printSchema()
+
+    exploratory_analysis(df_clean, args.output)
+
+    # Guardar datos limpios
+    df_clean.write.mode("overwrite").parquet(args.output + "/processed_parquet")
+
+    spark.stop()
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--input", required=True, help="Ruta del archivo de logs CSV")
+    parser.add_argument("--output", required=True, help="Ruta de salida para resultados")
+    args = parser.parse_args()
+    main(args)
